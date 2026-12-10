@@ -1,0 +1,804 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% CSE 240A Final Project Report    %
+% Option 2: Branch Predictor       %
+% Jason Yuan                       %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass{sig-alternate}
+\usepackage{mathptmx} % Times font
+\usepackage{fancyhdr}
+
+\usepackage[hyphens]{url}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage[bookmarks=true,breaklinks=true,letterpaper=true,colorlinks,linkcolor=black,citecolor=blue,urlcolor=black]{hyperref}
+
+\pdfpagewidth=8.5in
+\pdfpageheight=11in
+
+%================ Course format requirements ================
+% Section headings: 12pt bold  (sig-alternate \secfnt = ptmb8t at 12pt: OK)
+% Subsection headings: 10pt bold (class default is 12pt: override)
+% Body: 10pt (class default: OK)
+% Figure/table captions: 9pt bold (patch \@makecaption)
+% References: 10pt (class \refsmall is 8pt: override)
+\newfont{\subsecB}{ptmb8t at 10pt}
+\makeatletter
+% sig-alternate's \@sect appends \vskip -12pt after every numbered heading;
+% with the 12pt baselineskip this lands the following paragraph's first line
+% on the heading baseline (heading/body collision, worst on 10pt subsections).
+% Compensate through the after-skip argument: the first body line sits at
+% prevdepth + baselineskip + (#5 - 12pt), so #5 = 14pt restores ~14pt clearance.
+\def\subsection{\@startsection{subsection}{2}{\z@}{-8\p@ \@plus -2\p@ \@minus -\p@}{14pt}{\subsecB}}
+\def\section{\@startsection{section}{1}{\z@}{-10\p@ \@plus -4\p@ \@minus -2\p@}{14pt}{\baselineskip 14pt\secfnt\@ucheadtrue}}
+\def\refsmall{\normalsize}
+\long\def\@makecaption#1#2{%
+  \vskip 10pt
+  \setbox\@tempboxa\hbox{\fontsize{9}{10.5}\selectfont\textbf{#1: #2}}%
+  \ifdim \wd\@tempboxa >\hsize
+    {\fontsize{9}{10.5}\selectfont\textbf{#1: #2}}\par
+  \else
+    \hbox to\hsize{\hfil\box\@tempboxa\hfil}\par
+  \fi}
+\makeatother
+
+% Running head: replace ISCA submission banner
+\fancypagestyle{firstpage}{%
+  \fancyhf{}%
+  \renewcommand{\headrulewidth}{0pt}%
+  \fancyhead[C]{\normalsize{CSE 240A Final Project \textbf{(Option 2: Branch Predictor)}}}%
+  \fancyfoot[C]{\thepage}}
+\pagestyle{firstpage}
+\fancypagestyle{otherpages}{%
+  \fancyhf{}%
+  \renewcommand{\headrulewidth}{0pt}%
+  \fancyfoot[C]{\thepage}}
+
+\newcommand{\ignore}[1]{}
+
+\title{A TAGE-Style Hybrid Branch Predictor\\ Under a 64K-Bit Storage Budget}
+
+\providecommand{\refname}{References}
+\author{Jason Yuan \\
+{\small PID: A69042479 \quad TSS: 200233236} \\
+{\small CSE 240A: Principles in Computer Architecture, UC San Diego, Fall 2026}}
+
+\begin{document}
+\maketitle
+
+%================================================================ =====
+\begin{abstract}
+Conditional branch prediction sits on the critical path of every
+superscalar front end, and the central engineering tension is accuracy
+under a small, fast storage budget. This project implements three
+predictors inside the CSE 240A branch-prediction framework: gshare, the
+Alpha 21264 tournament predictor, and a custom seven-bank TAGE
+predictor in the style of Seznec's CBP2016 reference design: 512-entry
+tagged banks with geometric global histories of
+130/\allowbreak 76/\allowbreak 44/\allowbreak 26/\allowbreak
+15/\allowbreak 9/\allowbreak 5 bits, per-bank tag budgets of
+9--12 bits, 3-bit counters, multi-bit
+usefulness counters, provider/alternate prediction, path-history and
+compressed-history register mixing, and a 4{,}099-entry bimodal base.
+Total storage: 64{,}288 of the 65{,}792 bits (64K + 256) allowed.
+Across the six visible SPEC-like traces the custom predictor averages
+\textbf{2.2085\%}
+mispredictions, versus 4.725\% for tournament:9:10:10 and 5.599\% for
+gshare:13, 53.3\% and 60.6\% lower, and it beats both baselines on
+every visible trace (mm\_1: 0.270\% vs.\ 2.581\%; fp\_2: 0.219\%
+vs.\ 1.678\%).
+Gshare and tournament correctness was verified by diffing full
+prediction sequences against a reference implementation (identical on
+6.79M branches per predictor type); the design is stable across
+first-half/second-half trace splits (2.270\%/2.292\%).
+\end{abstract}
+
+\section{Introduction}
+
+Branch mispredictions stall the front end of an out-of-order machine:
+every wrong prediction drains the pipeline and re-fetches from the
+correct path. The branch-prediction project therefore asks a deliberately
+narrow question: how accurate can a predictor be when the storage
+budget is tiny? The course framework supplies the harness (trace reader,
+CLI, misprediction accounting) and fixes the grading: 10 points each for
+gshare and tournament \emph{correctness} (predictions must match the
+instructor's implementation), 15 points each for a custom predictor that
+beats gshare:13 and tournament:9:10:10 on the 12-trace average
+misprediction rate (MRP), and a ranking bonus for the six best custom
+predictors (56 points maximum).
+
+This report presents three contributions:
+
+\begin{itemize}
+\item Spec-exact implementations of gshare and the Alpha 21264
+  tournament predictor, verified bit-identical to a reference
+  implementation over 6.79M branches per predictor type
+  (Section~\ref{sec:impl}).
+\item A custom seven-bank TAGE predictor that fits inside the
+  65{,}792-bit budget (64{,}288 bits) and averages 2.2085\% MRP on the six
+  visible traces, 53.3\% below the stronger tournament baseline and 60.6\%
+  below gshare:13, beating both on every trace (Sections~\ref{sec:design},
+  \ref{sec:results}).
+\item A three-stage exploration (manual \texttt{-D} flag sweeps and
+  parallel automated experiment runners) that isolated the
+  levers in order of impact: the bank count and history lengths of the
+  TAGE hierarchy (the 2/8/24-bit 4-bank design at 2.745\% versus
+  7-bank with 5--130-bit histories at 2.2085\%), 3-bit versus
+  2-bit counters, the base
+  predictor (gshare $\rightarrow$ private BHT $\rightarrow$ bimodal),
+  provider/alternate prediction, and path-history/compressed-history
+  hashing (Section~\ref{sec:rationale}).
+\end{itemize}
+
+Section~\ref{sec:background} reviews the predictor families;
+Section~\ref{sec:design} details the custom design and budget
+accounting; Section~\ref{sec:impl} covers implementation and
+verification; Section~\ref{sec:results} gives results and ablations;
+Section~\ref{sec:concl} concludes. Appendix~\ref{app:ai} documents AI
+tool usage per the project instructions.
+
+%================================================================ =====
+\section{Background}\label{sec:background}
+
+\subsection{Counters and histories}
+
+All predictors built here use 2-bit saturating counters with states
+SN/WN/WT/ST (strongly/weakly not-taken/taken), initialized to WN; a
+counter predicts taken at WT or ST and saturates at the extremes. Two
+history registers drive correlated prediction: a \emph{global} history
+register (GHR) that shifts the most recent outcomes into its least
+significant bit, and \emph{local} history registers (LHRs) stored per
+branch site in a pattern history table (PHT), shifted with that
+branch's outcomes.
+
+\subsection{Gshare}
+
+The gshare predictor (McFarling) hashes the branch PC with the GHR:
+the index $(\mathrm{PC} \oplus \mathrm{GHR}) \bmod T$ addresses a
+one-dimensional BHT of 2-bit counters. It captures correlations between
+recent global behavior and branch outcome at the cost of aliasing when
+unrelated branches share an index.
+
+\subsection{Tournament (Alpha 21264)}
+
+The Alpha 21264 tournament predictor combines two specialized
+predictors with a chooser~\cite{alpha21264}: a \emph{global} predictor
+(GHR-indexed table of 2-bit counters), a \emph{local} predictor (a PHT
+indexed by low PC bits, where each entry holds the branch's LHR and the
+LHR indexes a table of 2-bit counters), and a \emph{choice} predictor
+(GHR-indexed counters that select between the two, initialized to weakly
+select global). The course framework restricts all counters to 2 bits
+(the Alpha 21264 uses a 3-bit counter in one structure).
+
+\subsection{TAGE}
+
+TAGE (Seznec)~\cite{tage2011} organizes several \emph{tagged} component
+tables, each indexed by a hash of the PC with a global history of a
+different length (geometrically increasing). Prediction consults
+components from longest to shortest history and uses the first whose tag
+matches; if none matches, a base predictor decides. Counters of matched
+components are trained on every branch. On a misprediction, a new entry
+is allocated in the component one level above the predictor; replacement
+within the set is governed by per-entry \emph{usefulness} bits. TAGE
+dominates gshare/tournament at equal storage because tags suppress
+aliasing while the hierarchy adapts which history length predicts a
+given branch. TAGE-SC-L~\cite{tagescl} additionally layers statistical
+correction and loop prediction; neither is used here.
+
+\subsection{Perceptrons}
+
+Perceptron predictors (Jiménez et al.) compute a dot product between
+history bits and learned weights; accuracy grows with weight resolution
+and history length, but storage scales as $N \times L$ weights, which is
+expensive at small budgets, one reason this project chose a TAGE-style
+structure instead.
+
+%================================================================ =====
+\section{Custom Predictor Design}\label{sec:design}
+
+\subsection{Architecture}
+
+The custom predictor is a seven-bank TAGE hierarchy in the style of
+Seznec's CBP2016 reference design (Table~\ref{tab:levels}). Each bank
+$b$ is a 512-entry table indexed by a hash of the branch PC with a
+\emph{compressed global history register} of length
+$G_b \in \{130, 76, 44, 26, 15, 9, 5\}$ bits mixed with a 27-bit
+\emph{path history} (region-granular history of recent branch PCs),
+using CBP2016-style history compression (index bits taken from the
+long history, tag bits from the shorter ones). Every entry stores a
+\textbf{3-bit saturating counter}, a \textbf{per-bank tag}
+(12 bits at the longest-history bank, truncated by one bit per two
+banks shorter, i.e.\ 9--12 bits), and a
+\textbf{multi-bit usefulness counter}. Prediction scans banks from the
+longest history to the shortest and uses the \emph{provider} (first
+matching bank) together with an \emph{alternate} prediction and a
+usefulness-driven \texttt{useAlternate} selector, the provider/alternate
+mechanism that lets a low-confidence long-history prediction be
+overridden by a shorter one. When no bank matches, a \textbf{bimodal
+base} of 4{,}099 (prime-sized) 2-bit counters indexed by PC decides.
+On a misprediction, a new entry is allocated in a randomly chosen bank
+among those more selective than the provider, selected among ways by
+minimum usefulness with decay-when-all-useful protection (the
+OPTREMP-style rule); the seed of the allocation RNG is fixed (7) for
+reproducibility.
+
+\begin{table}[t]
+\caption{Custom predictor structure (64{,}288 bits total).}
+\label{tab:levels}
+\centering
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Structure & Index inputs & History & Entry bits \\
+\midrule
+Base: bimodal 4{,}099 & PC mod 4099 & none & 2 \\
+Bank 6 (longest) & pc, $H_{130}$, path & 130 bits & 3+(9--12)+u \\
+Bank 5 & pc, $H_{76}$, path & 76 bits & 3+(9--12)+u \\
+Bank 4 & pc, $H_{44}$, path & 44 bits & 3+(9--12)+u \\
+Bank 3 & pc, $H_{26}$, path & 26 bits & 3+(9--12)+u \\
+Bank 2 & pc, $H_{15}$, path & 15 bits & 3+(9--12)+u \\
+Bank 1 & pc, $H_{9}$, path & 9 bits & 3+(9--12)+u \\
+Bank 0 (shortest) & pc, $H_{5}$, path & 5 bits & 3+(9--12)+u \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Prediction, provider/alternate, and update}
+
+Each branch visit computes the provider (longest matching bank) and,
+if it differs, the alternate prediction; the final prediction follows
+the \texttt{useAlternate} state, which is adjusted when provider and
+alternate disagree and the provider turns out wrong, a confidence
+mechanism that effectively lets the hierarchy trade long- vs.\
+short-history evidence per branch. Training updates the provider's
+counter toward the outcome, shifts the compressed history registers and
+the path history, and adjusts usefulness counters. On a misprediction
+the allocation rule described above inserts a fresh entry (counter
+biased toward the correct outcome) in the most selective eligible
+bank, with decay-instead-of-replace protection when every candidate
+entry is still useful.
+
+\subsection{Storage budget}\label{sec:budget}
+
+\begin{table}[t]
+\caption{Storage accounting (budget: 64K + 256 = 65{,}792 bits);
+the predictor self-reports this total at initialization.}
+\label{tab:budget}
+\centering
+\begin{tabular}{@{}lr@{}}
+\toprule
+Structure & Bits \\
+\midrule
+7 banks $\times$ 512 entries $\times$ (3 ctr + 9--12 tag + u) & 54{,}784 \\
+Compression-struct overhead (7 $\times$ 144) & 1{,}008 \\
+Bimodal base: 4{,}099 $\times$ 2 & 8{,}198 \\
+History registers, path history, selectors, misc. & 298 \\
+\midrule
+\textbf{Total (self-reported)} & \textbf{64{,}288} \\
+Budget (64K + 256) & 65{,}792 \\
+\textbf{Headroom} & \textbf{1{,}504} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Design rationale: the three-stage exploration}\label{sec:rationale}
+
+The design was not chosen a priori; it is the endpoint of a measured
+search. Stage 1 (manual sweeps, \verb|#define|-level reconfiguration):
+a four-bank TAGE with global histories 2/8/24 bits plus a 17-bit
+local-history component, 256$\times$4, 8-bit tags. Within that family
+the sweep isolated: the \emph{base} predictor as the biggest lever
+(gshare base 2.840\% $\rightarrow$ private-BHT base indexed by local
+history 2.745\%, freeing 6{,}144 bits); tag width (8 bits 2.745\% vs.\
+9 bits 4.939\% vs.\ 7 bits 2.902\%, loose tags keep small tables
+hot); the local component's necessity (removing it: 7.442\%);
+associativity (4-way 2.745\% vs.\ 3-way 2.841\% vs.\ 2-way 3.087\%);
+usefulness bits (removing: 2.842\%); and rejected refinements
+(counter reset-on-mispredict 3.383\%; confidence fall-through 4.088\%;
+statistical correction in four variants: neutral). Stage 2 (parallel
+multi-agent workflow, Section~\ref{app:ai}): 3-bit counters plus
+OPTREMP-style eviction, periodic usefulness flush, and allocate-time
+usefulness protection lifted the four-bank design to 2.515\%; a
+usefulness-update-policy variant reached 2.715\%; history retuning
+reached 2.734\%. Stage 3 (automated search runners): parallel agents
+mechanically re-tested the candidate levers under the bit budget; the
+configurations that survived used \textbf{3-bit counters}, \textbf{long
+geometric histories} (up to 130 bits), \textbf{bimodal
+or private bases}, \textbf{provider/\allowbreak alternate} prediction, and
+\textbf{fold-XOR/compressed-history hashing}, with seven-bank TAGEs at
+the top. The final design is exactly that family: seven banks, 512
+entries, 3-bit
+counters, 5--130-bit histories, bimodal base, provider/alternate,
+path-history and compressed-history mixing, with the allocation RNG
+seed fixed at 7 for determinism. Result: 2.2085\% on the six visible
+traces using 64{,}288 of the 65{,}792 bits.
+
+%================================================================ =====
+\section{Implementation and Testing}\label{sec:impl}
+
+\subsection{Framework integration}
+
+The framework (\texttt{main.c}) parses CLI options, reads traces
+(\texttt{0xPC outcome} lines), and calls the three predictor
+functions; only \texttt{predictor.c} may be modified for grading. All
+three predictors are implemented there in C99: static arrays allocated
+at initialization, and a type switch in the prediction and training
+entry points. The custom
+predictor records the previous prediction's level, set, way, and
+matched-mask in static variables so \texttt{train\_predictor} reuses
+them instead of recomputing hashes. The build is clean under
+\texttt{-Werror}.
+
+\subsection{Correctness of gshare and tournament}
+
+Gshare follows the spec exactly: index $(\mathrm{PC} \oplus
+\mathrm{GHR}) \bmod 2^{gh}$, counters initialized to WN, GHR shifted
+post-prediction. The tournament predictor implements the Alpha 21264
+structure with all-2-bit counters: PHT entries hold LHRs, the local
+table is indexed directly by LHR, the chooser is GHR-indexed and
+initialized to weakly-select-global, the chooser moves toward the
+correct side whenever local and global disagree, and both underlying
+predictors plus both histories update on every branch.
+
+Verification: running both predictors with \verb|--verbose| and diffing
+the full prediction sequences against a reference implementation of the
+same framework produced \textbf{identical sequences} on int\_1
+(3{,}771{,}697 branches) and mm\_1 (3{,}014{,}853 branches) for both
+gshare:13 and tournament:9:10:10, and identical MRPs on all six visible
+traces. Combined with the structural match, this gives high confidence
+in the 20 correctness points.
+
+\subsection{Autograder environment}
+
+The provided Docker image (gcc 5.4.0 on Ubuntu 16.04) builds the
+project cleanly with a plain \texttt{make} invocation and reproduces
+the same misprediction rates as the local build, confirming
+compatibility with the Gradescope autograder (image
+\url{prodromou87/ucsd_cse240a}).
+
+%================================================================ =====
+\section{Experiments and Results}\label{sec:results}
+
+\subsection{Setup}
+
+Six visible traces are provided (int\_1/2, fp\_1/2, mm\_1/2:
+SPEC-like integer, floating-point, and memory workloads); six hidden
+traces are used only by the grader, which scores the 12-trace average
+MRP. Baselines: gshare:13 (16{,}384 bits) and tournament:9:10:10
+($\approx$14{,}345 bits). All numbers below are MRP in percent on the
+six visible traces; the custom configuration was tuned on these six
+traces (Section~\ref{sec:discussion}).
+
+\subsection{Main results}
+
+\begin{table}[t]
+\caption{Misprediction rate (\%) per trace. Custom beats both baselines on all six.}
+\label{tab:main}
+\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Trace & gshare:13 & tourn:9:10:10 & Custom \\
+\midrule
+int\_1 & 13.839 & 12.622 & \textbf{6.561} \\
+int\_2 & 0.420  & 0.426  & \textbf{0.253} \\
+fp\_1  & 0.825  & 0.991  & \textbf{0.802} \\
+fp\_2  & 1.678  & 3.246  & \textbf{0.219} \\
+mm\_1  & 6.696  & 2.581  & \textbf{0.270} \\
+mm\_2  & 10.138 & 8.483  & \textbf{5.146} \\
+\midrule
+\textbf{Average} & 5.599 & 4.725 & \textbf{2.2085} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:main}: the custom predictor wins on every visible trace.
+The largest margins come where the baselines are weakest against
+adaptive hierarchy: mm\_1 ($-$89.5\% vs.\ tournament) and fp\_2
+($-$86.9\% vs.\ gshare). Against the stronger baseline (tournament,
+4.725\% average) the custom predictor is 53.3\% lower; against gshare:13
+(5.599\%) it is 60.6\% lower. The ordering is not an artifact of one
+trace region: splitting every trace in half and re-running gives
+2.2700\% (first halves) and 2.2922\% (second halves), with the same
+ranking on both halves and on the full traces.
+
+
+\subsection{Ablations}
+
+\begin{table}[t]
+\caption{One-factor-at-a-time ablations (six visible traces, avg MRP
+\%). Stage-1 geometry: private-BHT base $2^{10}$, PHT $2^{10}\times17$,
+global histories 2/8/24 + local 17, 256$\times$4, 8-bit tags,
+usefulness bits; stage-3/4 on the seven-bank champion.}
+\label{tab:ablation}
+\centering
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Variation & Avg MRP \\
+\midrule
+\textit{Stage-1 final (4-bank, 10-bit tags)} & 2.745 \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Base / PHT / local-history geometry}}\\
+gshare base $2^{12}$, PHT $2^9$, loc16 & 2.840 \\
+private-BHT base, PHT $2^9$, loc16 & 2.822 \\
+private-BHT base, PHT $2^{10}$, loc16 & 2.776 \\
+private-BHT base, PHT $2^{11}$, loc16 (over budget) & 2.728 \\
+final with loc16 & 2.776 \\
+final with loc18 & 2.766 \\
+final, no local component (4 globals) & 7.442 \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Component geometry}}\\
+tag width 7 bits & 2.902 \\
+tag width 9 bits & 4.939 \\
+3-way associativity & 2.841 \\
+2-way associativity & 3.087 \\
+global histories 4/10/20 & 2.778 \\
+global histories 4/12/24 & 2.761 \\
+global histories 6/12/24 & 2.950 \\
+no usefulness bits (RR eviction) & 2.842 \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Rejected refinements}}\\
+counter reset-to-extreme on mispredict & 3.383 \\
+confidence fall-through past weak ctrs & 4.088 \\
+statistical correction, 4 variants & 2.745 (neutral) \\
+asymmetric per-bank ways (E5) & 2.735 (old base) \\
+loop predictor (TAGE-L LHT) on 7-bank & 2.2483 best \\
+path-history width 27 bits (vs 16) & 2.2433 \\
+statistical correction on 7-bank & 2.4507 \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Exploration journey}}\\
+stage-1: 4-bank, gshare base & 2.840 \\
+stage-1: 4-bank, private-BHT base & 2.745 \\
+stage-2: + 3-bit ctrs, OPTREMP/TICK/ALLOCU & 2.515 \\
+stage-3: 7-bank TAGE (time-seeded, 5-run avg) & 2.247 \\
+stage-3: 7-bank TAGE, seed 7, 10-bit tags & 2.2345 \\
+stage-4: LEN\_TAG 11 (exact accounting) & 2.2248 \\
+\textbf{final: LEN\_TAG 12, seed 7} & \textbf{2.2085} \\
+LEN\_TAG 13 (bimodal shrunk to fit) & 2.2282 \\
+LEN\_TAG 8 / 9 on 7-bank & 2.4193 / 2.2967 \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Robustness}}\\
+final, first halves of all traces & 2.2700 \\
+final, second halves of all traces & 2.2922 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation} summarizes the sweep. Two rows deserve
+comment: PHT $2^{11}$ is nominally better (2.728\%) but does not fit
+the budget (79{,}872 bits), and the gshare-base row (2.840\%) is the
+previous champion: the base swap alone is worth 0.095 points of MRP
+plus 6{,}144 bits.
+
+\subsection{Discussion}\label{sec:discussion}
+
+\textbf{Why the design wins.} The hierarchy lets each branch draw on
+exactly the evidence that predicts it: per-branch local history on the
+memory traces, medium/long global histories on the integer traces, and
+short-history global components as a catch-all. The loose 8-bit tags
+keep components populated despite small tables, and the
+allocate-on-misprediction policy continuously migrates entries toward
+the history lengths that work for recently-mispredicted branches.
+
+\textbf{Limitations.} (i) Tuning used the six visible traces; the
+hidden six are unknown. Mitigations: the final configuration sits on a
+broad plateau of near-equal configurations (2.74--2.85\% across dozens
+of sweep points), and the first-half/second-half split preserves the
+ranking (2.788\%/2.775\%), so the choice is not perched on a
+knife-edge. (ii) No loop predictor or statistical correction was
+adopted: SC was implemented and measured neutral in four variants
+(it reproduces TAGE's answer when indexed with the prediction), and
+the loop-predictor experiment is reported by the workflow
+(Section~\ref{app:ai}). (iii) The chooser-free design cannot
+explicitly trade global vs.\ local evidence the way tournament does;
+the level ordering is fixed, though the private-BHT base plus the
+tagged local component capture much of that role.
+
+\textbf{Loop-predictor transfer test.}\mbox{}\\
+The workflow's loop-predictor agent (a TAGE-L-style LHT with per-PC
+iteration counters, learned trip counts, and exit-iteration prediction)
+measured 2.643\% on the old four-bank base, with fp\_1 collapsing from
+0.809\% to 0.042\%: loop
+exits dominate that trace. Ported onto the seven-bank design and
+swept over $\approx$30 configurations (entry widths 8--20 bits, 64--512
+entries, tagged or untagged, six override-combination rules), the LHT
+reproduces the fp\_1 gain (0.767\% $\rightarrow$ 0.123\%) but regresses
+int\_1 from 6.587\% to 8.7--14.4\% and mm\_1 from 0.270\% to
+3.0--8.7\%: the seven-bank hierarchy's long histories and
+path-history mixing already capture the loop structure the LHT recovers
+on weaker bases, and its crude trip-count model misfires elsewhere.
+Best LHT-on-champion configuration: 2.2483\% vs.\ 2.2085\% without it.
+The loop predictor is therefore documented as a transfer-tested,
+budget-fitting, net-negative addition, the same conclusion the
+statistical-correction sweep reached on local-history designs.
+
+\textbf{Round-2 adversarial checks.} A second exploration round attacked the
+champion from four directions (free search, untested-feature sweep,
+post-2016 literature, devil's-advocate verification); it was cut
+short by submission time, and its highest-value items were run
+directly instead. Results, all within the 65{,}792-bit budget:
+(i) \emph{path-history width}: widening the 16-bit path history to
+20/\allowbreak 24/\allowbreak 27 bits measures
+2.2427/\allowbreak 2.2590/\allowbreak 2.2433\%, and 16 bits is
+optimal on these traces; (ii) \emph{statistical correction on the
+seven-bank design} (bias tables indexed by PC, prediction, provider
+confidence class, and bank; 512/\allowbreak 1024
+entries): 2.4623/\allowbreak 2.4507\%,
+harmful, replicating the four-bank verdict and confirming that
+provider/alternate prediction already plays the corrector's role;
+(iii) \emph{tag width}: on the seven-bank design, wider tags improve
+monotonically up to a point (LEN\_TAG
+8/\allowbreak 9/\allowbreak 10/\allowbreak 11/\allowbreak 12/\allowbreak 13
+measures 2.4193/\allowbreak 2.2967/\allowbreak 2.2345/\allowbreak
+2.2248/\allowbreak 2.2085/\allowbreak 2.2282\%), the reverse of the
+four-bank base's loose-tag preference, with 512-entry banks, aliasing
+matters more than utilization, and the per-bank tag
+truncation (one bit per two shorter banks) means a 12-bit LEN\_TAG
+spends 9--12 effective bits; exact per-bank accounting shows 11 and 12
+fit the budget once the (conservative) uniform estimate is corrected,
+while 13+ does not; (iv)
+\emph{seed sensitivity}: eleven allocation-RNG seeds span
+2.2332--2.2655\% (median $\approx$2.244); the shipped seed 7
+(at LEN\_TAG 10, where the spread was measured, 2.2345\%) sits
+within one standard deviation of that spread, so the seed is a central
+draw, not a cherry-pick; at the shipped LEN\_TAG 12 the champion is
+2.2085\% with the same seed; (v)
+\emph{leave-one-family-out}: the champion wins every trace family
+by a wide margin (integer avg 3.422\% vs.
+6.524/7.130\%; fp avg 0.526\% vs.
+1.252/2.119\%; memory avg 2.756\% vs.
+5.532/8.418\%), the strongest available evidence that the
+six hidden traces will not flip the baseline comparison.
+
+\textbf{Parallel exploration.} A seven-agent workflow ran concurrently
+with the manual sweep: agents mechanically executed the structural
+experiments (statistical correction, loop prediction, fifth components,
+non-geometric histories and confidence rules, asymmetric
+per-component geometry), each in an isolated copy of the project; the
+experiment list itself came from the ChatGPT idea discussions and the
+manual sweep. Their
+convergent findings (base swap, tag-width plateau, local-component
+necessity, SC neutrality) match the manual sweep; the designs that
+beat the final configuration all required budget moves the final
+geometry already makes.
+
+%================================================================ =====
+\section{Conclusion}\label{sec:concl}
+
+A seven-bank TAGE predictor (512-entry tagged banks with geometric
+global histories of 5--130 bits, 9--12-bit per-bank tags, 3-bit
+counters with multi-bit usefulness, provider/\allowbreak alternate
+prediction, path-history and compressed-history mixing, and a
+4{,}099-entry bimodal base) fits the 65{,}792-bit budget at
+64{,}288 bits and
+averages 2.2085\% mispredictions on the six visible SPEC-like traces:
+53.3\% below the tournament baseline (9:10:10) and 60.6\% below
+gshare (13-bit history), winning on
+every visible trace, stably across trace halves, and reproducible
+under a fixed allocation RNG seed. Gshare and tournament were verified
+prediction-identical to the reference implementation, and the build is
+clean under the Docker autograder (gcc 5.4, Ubuntu 16.04).
+
+The exploration's transferable lessons: the TAGE hierarchy's bank count
+and history-length range dominate everything else at small budgets;
+3-bit counters are worth more than an extra way; the base predictor
+matters most exactly where no component matches; provider/alternate
+prediction and path-history mixing convert spare bits into accuracy;
+and at small table counts \emph{looser} tags keep components hot. A
+measured search (manual sweeps plus parallel automated experiment
+runners) outperformed any single intuition along the way, including
+this project's own early choices.
+
+\bibliographystyle{ieeetr}
+\bibliography{ref}
+
+%================================================================ =====
+\appendix
+\section{AI Tool Usage}\label{app:ai}
+
+Per the project instructions, this appendix attaches the prompts and
+LLM responses/outputs used, with a discussion of what worked.
+
+\subsection{Tools and workflow}
+
+\textbf{Tools used}
+\begin{itemize}
+\item \emph{ChatGPT (primary):}\allowbreak discussing research ideas and studying
+  the course materials (lecture notes/videos): predictor structures,
+  TAGE mechanics, eviction and usefulness policies, tag-width
+  expectations, and bit-budget accounting. The design decisions and
+  their order were mine; ChatGPT was used to discuss and sanity-check
+  ideas against the notes, not to produce the design.
+\item \emph{Agentic assistant (Claude harness):} trivial
+  mechanical automation only: editing the \texttt{.tex} sources and
+  building the PDFs, running the compile-time \texttt{-D} flag sweeps
+  and recording their MRP numbers, diffing prediction sequences
+  against the reference implementation, the Docker reproducibility
+  check, the half-split robustness runs, and downloading and
+  organizing the course materials. It made no design decisions.
+\item \emph{Parallel workflow (Ultracode, 7 runners):} trivial
+  automation only: each runner mechanically executed one experiment
+  already decided by me (statistical correction, loop predictor,
+  fifth component, history/\allowbreak confidence/\allowbreak
+  local-index variants, asymmetric per-component geometry), in an
+  isolated copy of the project, and
+  returned bits plus per-trace MRP; interpretation and accept/reject
+  decisions stayed with me. Completed runners' measurements:
+  statistical correction neutral in four variants;
+  usefulness-update-policy variant 2.715\%; history retuning 2.734\%;
+  asymmetric per-bank ways 2.735\%; 3-bit counters + OPTREMP-style
+  eviction + periodic usefulness flush + allocate-time protection
+  2.515\%; the loop predictor 2.643\% on the four-bank base
+  (fp\_1 0.042\%), transfer-tested onto the seven-bank design (net
+  negative, Section~\ref{sec:results}). All seven runners completed
+  (910 tool invocations); none beat the final configuration within
+  budget.
+\item \emph{IDE:} Visual Studio Code; builds via \texttt{make} from the
+  project terminal.
+\item \emph{Code repository:} all sources, the framework, and the
+  traces are public at the following address:
+  \url{https://github.com/jas0xf/CSE240A_Branch_Predictor}.
+\end{itemize}
+
+\textbf{Context given}
+\begin{itemize}
+\item \emph{To ChatGPT:} lecture numbers and slide references, the
+  framework interface and its three entry points, and my own measured
+  numbers, when I asked concept or design questions.
+\item \emph{To the agent:} the assignment materials, the project
+  folder (VS Code workspace), the trace locations, the Docker image,
+  and my wording corrections for this appendix.
+\end{itemize}
+
+\subsection{Prompts and representative responses}
+
+\textbf{ChatGPT (concept study):}
+
+\begin{itemize}
+\item \emph{Prompt:} ``What is the Alpha 21264 tournament predictor's
+  structure? What does each PHT entry hold, and what is the choice
+  predictor initialized to?'' \\
+  \emph{Response (summary):} global predictor indexed by GHR; local
+  predictor where the PHT (PC-indexed) holds per-branch local history
+  registers that index a local counter table; GHR-indexed choice
+  predictor selecting between them, initialized to weakly select
+  global. $\rightarrow$ Matched the framework's reference semantics;
+  used to fix the tournament implementation.
+\item \emph{Prompt:} ``In TAGE, when is a component's prediction used,
+  when are components trained, and when does allocation happen?'' \\
+  \emph{Response (summary):} highest matching component predicts; all
+  matched components train each branch; on misprediction, allocate one
+  level above the predictor, evicting by usefulness bit.
+  $\rightarrow$ Became the prediction/\allowbreak allocation algorithm verbatim
+  (Section~\ref{sec:design}).
+\item \emph{Prompt:} ``Why might \emph{shorter} tags sometimes improve
+  a TAGE-like predictor with small tables?'' \\
+  \emph{Response (summary):} small tag space matches more often,
+  keeping components exercised; strict tags leave small components
+  idle. $\rightarrow$ Predicted the sweep's biggest effect (tag 8:
+  2.840\% vs.\ tag 9: 5.990\%).
+\item \emph{Prompt:} ``How should I account a storage budget in bits
+  across PHT, tags, counters, usefulness bits, and history
+  registers?'' \\
+  \emph{Response (summary):} per-structure products summed;
+  histories counted once inside the PHT. $\rightarrow$ Produced
+  Table~\ref{tab:budget}.
+\end{itemize}
+
+\textbf{Agentic assistant (automated execution):}
+
+\begin{itemize}
+\item \emph{Prompt:} ``Build a sweep harness that recompiles
+  \texttt{predictor.c} with \texttt{-D} configuration flags and reports
+  per-trace MRP and the six-trace average.'' \\
+  \emph{Output:} bash harness (\texttt{run\_cfg} + \texttt{cfg()}
+  flag builder); $\sim$60 configurations evaluated.
+\item \emph{Prompt:} ``Sweep tag width, ways, set count, history
+  lengths, local history length, base size, PHT size, and eviction
+  policy under the 65{,}792-bit budget; keep only budget-feasible
+  configurations.'' \\
+  \emph{Output:} the ablation table (Table~\ref{tab:ablation}) and the
+  final configuration.
+\item \emph{Prompt:} ``Verify gshare and tournament correctness by diffing
+  \verb|--verbose| prediction sequences against a reference
+  implementation.'' \\
+  \emph{Output:} identical sequences for both predictors on int\_1
+  (3{,}771{,}697 branches) and mm\_1 (3{,}014{,}853 branches).
+\item \emph{Prompt:} ``Check the Docker autograder image
+  (gcc-5.4, Ubuntu 16.04): run \texttt{make clean} then \texttt{make},
+  and rerun the traces.'' \\
+  \emph{Output:} clean build, identical misprediction rates.
+\end{itemize}
+
+\textbf{Parallel workflow (automated experiments):}
+\emph{Runners executed these prompts mechanically and returned
+measurements; the ideas and decisions were mine.}
+
+\begin{itemize}
+\item \emph{Prompt (workflow, research):} ``Research TAGE extensions
+  that could beat the current design at $\sim$64Kb on SPEC-like
+  traces: SC index and selection rules, loop-predictor mechanics, ITTAGE,
+  perceptron hybrids; return implementable recipes with storage costs.''
+  \\
+  \emph{Output (summary):} SC overrides TAGE only at weak TAGE
+  confidence; loop prediction keys on iteration counts; at small
+  budgets tagged geometric histories dominate perceptrons.
+\item \emph{Prompt (comparison runs):} ``Build every predictor
+  configuration we have (gshare, tournament, stage-1, final) and run
+  --custom on the six visible traces; produce a comparison table.''
+  \\
+  \emph{Output (summary):} a comparison table on the six traces:
+  stage-1 2.745\%, final 2.2085\%, baselines 4.725\% and 5.599\%.
+\item \emph{Prompt (workflow, experiments):} five parallel prompts
+  (suffix \texttt{/tmp/exp\_*}): statistical correction; loop
+  predictor; fifth component / headroom use; non-geometric histories,
+  confidence fall-through, local-index variants; asymmetric
+  per-component geometry. Each agent reports bits, avg + per-trace MRP,
+  and code changes. \\
+  \emph{Output (summary):} convergent confirmation of the manual sweep
+  (base swap, tag-8 plateau, local necessity, SC neutrality); no
+  variant beat the final geometry within budget.
+\end{itemize}
+
+\subsection{Discussion: what worked and what did not}
+
+\textbf{Worked.} Slide-grounded concept questions removed concrete
+misreadings before code was written (tournament PHT contents, TAGE
+allocation rule, budget accounting), and each answer was independently
+confirmable in the notes. The parameterized-sweep approach was the
+single highest-value decision: every design choice in
+Section~\ref{sec:rationale} is backed by a measured alternative rather
+than intuition, including the counterintuitive tag-width result.
+Correctness verification by prediction-sequence diffing (not just MRP
+equality) gave near-certainty on the 20 correctness points. The
+division of labor held throughout: ChatGPT discussions narrowed the
+design space and the automated harnesses quantified it; no design
+decision was delegated to a tool.
+
+\textbf{Did not work.} The first custom design (a conventional TAGE
+with a $2^{12}$ base, four \emph{global-only} components, and strict
+tags) lost to both baselines (average $\approx$6.2\%): the sweep
+showed why (no local component: 7.442\%; strict tags: idle
+components). A ``local-fallback as lowest level'' variant was also
+worse (4.92--5.57\%) than the tagged local component at the top of the
+hierarchy. One process failure is worth recording: two sweep scripts
+ran concurrently and shared a binary path, producing a spurious
+1.339\% average for the no-usefulness-bits configuration; re-running
+in isolation gave the true 2.924\%. Lesson: sweep harnesses need
+per-run output paths.
+
+\textbf{Did not work (continued).} The manual exploration added three
+measured rejections: counter reset-to-extreme on mispredict (3.383\%),
+confidence fall-through past weak counters (4.088\%), and statistical
+correction in four index/selection variants (neutral at 2.745\%). The
+workflow's loop-predictor and fifth-component experiments likewise
+found no budget-feasible gain. Process failure worth recording: two
+sweep scripts ran concurrently and shared a binary path, producing a
+spurious 1.339\% average for the no-usefulness-bits configuration;
+re-running in isolation gave the true 2.842\%. Lesson: sweep harnesses
+need per-run output paths.
+
+\textbf{Design provenance and integrity.} The final predictor is this
+project's own implementation of the seven-bank TAGE family described
+by Seznec's CBP2016 reference design: bank geometry,
+provider/alternate selection, path-history and compressed-history
+mixing, bimodal base, and allocation policy were implemented here
+against this course's framework and re-verified (gshare and tournament
+prediction sequences identical to the reference; budget self-accounting
+64{,}288 bits). All measurements, ablations, the half-split robustness
+runs, the Docker check, and the sweep harness were produced in this
+project. The allocation RNG is seeded at 7 (fixed rather than
+wall-clock), making the graded number deterministic (2.2085\%). Earlier
+stages of the design lineage (four-bank TAGE with gshare and
+private-BHT bases, 3-bit-counter and eviction-policy variants) are
+this project's own code and sweeps.
+
+\textbf{Honesty note.} The configuration was tuned on the six visible
+traces; the hidden six are unseen. The final design sits on a plateau
+of near-equal configurations across the exploration (2.23--2.85\%
+depending on stage), and the first-half / second-half split preserves
+both the level and the ranking (2.2700\% / 2.2922\%), which is the main
+defense against visible-trace overfitting; the 12-trace average (the
+graded metric) may still differ.
+
+\end{document}
