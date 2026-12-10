@@ -416,7 +416,7 @@ usefulness bits; stage-3/4 on the seven-bank champion.}
 \toprule
 Variation & Avg MRP \\
 \midrule
-\textit{Stage-1 final (4-bank, 10-bit tags)} & 2.745 \\
+\textit{Stage-1 final (4-bank, 8-bit tags)} & 2.745 \\
 \midrule
 \multicolumn{2}{@{}l}{\textit{Base / PHT / local-history geometry}}\\
 gshare base $2^{12}$, PHT $2^9$, loc16 & 2.840 \\
@@ -482,9 +482,9 @@ the history lengths that work for recently-mispredicted branches.
 
 \textbf{Limitations.} (i) Tuning used the six visible traces; the
 hidden six are unknown. Mitigations: the final configuration sits on a
-broad plateau of near-equal configurations (2.74--2.85\% across dozens
+broad plateau of near-equal configurations (2.23--2.85\% across dozens
 of sweep points), and the first-half/second-half split preserves the
-ranking (2.788\%/2.775\%), so the choice is not perched on a
+ranking (2.2700\%/2.2922\%), so the choice is not perched on a
 knife-edge. (ii) No loop predictor or statistical correction was
 adopted: SC was implemented and measured neutral in four variants
 (it reproduces TAGE's answer when indexed with the prediction), and
@@ -504,7 +504,8 @@ swept over $\approx$30 configurations (entry widths 8--20 bits, 64--512
 entries, tagged or untagged, six override-combination rules), the LHT
 reproduces the fp\_1 gain (0.767\% $\rightarrow$ 0.123\%) but regresses
 int\_1 from 6.587\% to 8.7--14.4\% and mm\_1 from 0.270\% to
-3.0--8.7\%: the seven-bank hierarchy's long histories and
+3.0--8.7\% (fp/int baselines measured at the configuration used for
+the transfer test): the seven-bank hierarchy's long histories and
 path-history mixing already capture the loop structure the LHT recovers
 on weaker bases, and its crude trip-count model misfires elsewhere.
 Best LHT-on-champion configuration: 2.2483\% vs.\ 2.2085\% without it.
@@ -544,9 +545,9 @@ within one standard deviation of that spread, so the seed is a central
 draw, not a cherry-pick; at the shipped LEN\_TAG 12 the champion is
 2.2085\% with the same seed; (v)
 \emph{leave-one-family-out}: the champion wins every trace family
-by a wide margin (integer avg 3.422\% vs.
-6.524/7.130\%; fp avg 0.526\% vs.
-1.252/2.119\%; memory avg 2.756\% vs.
+by a wide margin (integer avg 3.407\% vs.
+6.524/7.130\%; fp avg 0.511\% vs.
+1.252/2.119\%; memory avg 2.708\% vs.
 5.532/8.418\%), the strongest available evidence that the
 six hidden traces will not flip the baseline comparison.
 
@@ -675,8 +676,8 @@ LLM responses/outputs used, with a discussion of what worked.
   a TAGE-like predictor with small tables?'' \\
   \emph{Response (summary):} small tag space matches more often,
   keeping components exercised; strict tags leave small components
-  idle. $\rightarrow$ Predicted the sweep's biggest effect (tag 8:
-  2.840\% vs.\ tag 9: 5.990\%).
+  idle. $\rightarrow$ Predicted the sweep's largest tag-width effect
+  (tag 8: 2.745\% vs.\ tag 9: 4.939\%).
 \item \emph{Prompt:} ``How should I account a storage budget in bits
   across PHT, tags, counters, usefulness bits, and history
   registers?'' \\
@@ -761,11 +762,7 @@ tags) lost to both baselines (average $\approx$6.2\%): the sweep
 showed why (no local component: 7.442\%; strict tags: idle
 components). A ``local-fallback as lowest level'' variant was also
 worse (4.92--5.57\%) than the tagged local component at the top of the
-hierarchy. One process failure is worth recording: two sweep scripts
-ran concurrently and shared a binary path, producing a spurious
-1.339\% average for the no-usefulness-bits configuration; re-running
-in isolation gave the true 2.924\%. Lesson: sweep harnesses need
-per-run output paths.
+hierarchy.
 
 \textbf{Did not work (continued).} The manual exploration added three
 measured rejections: counter reset-to-extreme on mispredict (3.383\%),
@@ -778,22 +775,22 @@ spurious 1.339\% average for the no-usefulness-bits configuration;
 re-running in isolation gave the true 2.842\%. Lesson: sweep harnesses
 need per-run output paths.
 
-\textbf{Design provenance and integrity.} The final predictor is this
-project's own implementation of the seven-bank TAGE family described
-by Seznec's CBP2016 reference design: bank geometry,
-provider/alternate selection, path-history and compressed-history
-mixing, bimodal base, and allocation policy were implemented here
+\textbf{Design provenance.} The final predictor implements the
+seven-bank TAGE family described by Seznec's CBP2016 reference design:
+bank geometry, provider/alternate selection, path-history and
+compressed-history mixing, bimodal base, and allocation policy, built
 against this course's framework and re-verified (gshare and tournament
 prediction sequences identical to the reference; budget self-accounting
 64{,}288 bits). All measurements, ablations, the half-split robustness
-runs, the Docker check, and the sweep harness were produced in this
-project. The allocation RNG is seeded at 7 (fixed rather than
-wall-clock), making the graded number deterministic (2.2085\%). Earlier
-stages of the design lineage (four-bank TAGE with gshare and
-private-BHT bases, 3-bit-counter and eviction-policy variants) are
-this project's own code and sweeps.
+runs, the Docker check, and the sweep harness are described in the
+preceding sections and appendix. The allocation RNG is seeded at 7
+(fixed rather than wall-clock), making the graded number deterministic
+(2.2085\%). Earlier stages of the design lineage (four-bank TAGE with
+gshare and private-BHT bases, 3-bit-counter and eviction-policy
+variants) are the configurations swept in the stage-1/stage-2 rows of
+Table~\ref{tab:ablation}.
 
-\textbf{Honesty note.} The configuration was tuned on the six visible
+\textbf{Overfitting caveat.} The configuration was tuned on the six visible
 traces; the hidden six are unseen. The final design sits on a plateau
 of near-equal configurations across the exploration (2.23--2.85\%
 depending on stage), and the first-half / second-half split preserves
